@@ -3,7 +3,9 @@
 use std::fs;
 use std::path::PathBuf;
 
-use crate::processing::{FolderNameError, ProcessError, JPEG_QUALITY};
+use crate::processing::{
+    FolderNameError, ProcessError, DEFAULT_LONG_EDGE, JPEG_QUALITY, MAX_LONG_EDGE, MIN_LONG_EDGE,
+};
 
 const CONFIG_DIR: &str = "photo-resizer";
 const CONFIG_FILE: &str = "settings.conf";
@@ -32,18 +34,8 @@ impl Language {
     }
 
     pub fn load() -> Self {
-        let Some(path) = config_path() else {
-            return Self::English;
-        };
-
-        let Ok(contents) = fs::read_to_string(path) else {
-            return Self::English;
-        };
-
-        contents
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix("language="))
-            .find_map(Self::from_code)
+        read_setting("language")
+            .and_then(|code| Self::from_code(&code))
             .unwrap_or(Self::English)
     }
 
@@ -57,8 +49,8 @@ impl Language {
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            Self::English => "Drop a batch. Pick a folder name. Get web-ready copies.",
-            Self::Swedish => "Släpp in en batch. Välj ett mappnamn. Få webbklara kopior.",
+            Self::English => "Resize photos for delivery",
+            Self::Swedish => "Ändra storlek inför leverans",
         }
     }
 
@@ -85,21 +77,23 @@ impl Language {
 
     pub fn drop_hint_empty(self) -> &'static str {
         match self {
-            Self::English => "Drag in a batch of images or click to browse · JPG, PNG, WebP, TIFF, BMP and more",
-            Self::Swedish => "Dra in en batch bilder eller klicka för att bläddra · JPG, PNG, WebP, TIFF, BMP med flera",
+            Self::English => "Drag in photos or whole folders, or click to browse. JPG, PNG, WebP, TIFF and more.",
+            Self::Swedish => "Dra in bilder eller hela mappar, eller klicka för att bläddra. JPG, PNG, WebP, TIFF med flera.",
         }
     }
 
     pub fn drop_hint_more(self) -> &'static str {
         match self {
-            Self::English => "Drag files or folders in at any time · click to browse",
-            Self::Swedish => "Dra in filer eller mappar när som helst · klicka för att bläddra",
+            Self::English => "Drag in more files or folders at any time, or click to browse.",
+            Self::Swedish => {
+                "Dra in fler filer eller mappar när som helst, eller klicka för att bläddra."
+            }
         }
     }
 
     pub fn batch(self) -> &'static str {
         match self {
-            Self::English => "Batch",
+            Self::English => "Photos",
             Self::Swedish => "Bilder",
         }
     }
@@ -134,8 +128,8 @@ impl Language {
 
     pub fn working(self) -> &'static str {
         match self {
-            Self::English => "Resizing with Lanczos3…",
-            Self::Swedish => "Ändrar storlek med Lanczos3…",
+            Self::English => "Resizing…",
+            Self::Swedish => "Ändrar storlek…",
         }
     }
 
@@ -153,10 +147,10 @@ impl Language {
         }
     }
 
-    pub fn new_folder(self) -> &'static str {
+    pub fn save_to(self) -> &'static str {
         match self {
-            Self::English => "New folder",
-            Self::Swedish => "Ny mapp",
+            Self::English => "Save to",
+            Self::Swedish => "Spara i",
         }
     }
 
@@ -167,10 +161,10 @@ impl Language {
         }
     }
 
-    pub fn choose_folder(self) -> &'static str {
+    pub fn choose(self) -> &'static str {
         match self {
-            Self::English => "Choose output folder",
-            Self::Swedish => "Välj utmapp",
+            Self::English => "Choose…",
+            Self::Swedish => "Välj…",
         }
     }
 
@@ -195,17 +189,145 @@ impl Language {
         }
     }
 
-    pub fn resizing(self) -> &'static str {
-        match self {
-            Self::English => "Resizing…",
-            Self::Swedish => "Ändrar storlek…",
-        }
-    }
-
     pub fn resize_images(self) -> &'static str {
         match self {
             Self::English => "Resize images",
             Self::Swedish => "Ändra storlek",
+        }
+    }
+
+    pub fn long_edge(self) -> &'static str {
+        match self {
+            Self::English => "Long edge",
+            Self::Swedish => "Långsida",
+        }
+    }
+
+    pub fn long_edge_hint(self) -> &'static str {
+        match self {
+            Self::English => "Pixels · photos are never enlarged",
+            Self::Swedish => "Pixlar · bilder förstoras aldrig",
+        }
+    }
+
+    pub fn custom_edge_placeholder(self) -> &'static str {
+        match self {
+            Self::English => "Custom size in px",
+            Self::Swedish => "Egen storlek i px",
+        }
+    }
+
+    pub fn long_edge_invalid(self) -> String {
+        match self {
+            Self::English => format!("Enter a size from {MIN_LONG_EDGE} to {MAX_LONG_EDGE} px."),
+            Self::Swedish => {
+                format!("Ange en storlek från {MIN_LONG_EDGE} till {MAX_LONG_EDGE} px.")
+            }
+        }
+    }
+
+    pub fn quality_hint(self) -> &'static str {
+        match self {
+            Self::English => "Used when a JPEG is re-encoded",
+            Self::Swedish => "Används när en JPEG kodas om",
+        }
+    }
+
+    pub fn metadata(self) -> &'static str {
+        match self {
+            Self::English => "Metadata",
+            Self::Swedish => "Metadata",
+        }
+    }
+
+    pub fn keep_metadata(self) -> &'static str {
+        match self {
+            Self::English => "Keep EXIF (camera, capture date, copyright)",
+            Self::Swedish => "Behåll EXIF (kamera, datum, upphovsrätt)",
+        }
+    }
+
+    pub fn metadata_hint(self) -> &'static str {
+        match self {
+            Self::English => "Turn off to remove camera details and GPS location before sending. The colour profile is always kept.",
+            Self::Swedish => "Stäng av för att ta bort kamerainformation och GPS-position innan du skickar. Färgprofilen behålls alltid.",
+        }
+    }
+
+    pub fn folder_name(self) -> &'static str {
+        match self {
+            Self::English => "Folder name",
+            Self::Swedish => "Mappnamn",
+        }
+    }
+
+    pub fn resize_again(self) -> &'static str {
+        match self {
+            Self::English => "Resize all again",
+            Self::Swedish => "Ändra storlek på alla igen",
+        }
+    }
+
+    pub fn cancel(self) -> &'static str {
+        match self {
+            Self::English => "Cancel",
+            Self::Swedish => "Avbryt",
+        }
+    }
+
+    pub fn cancelling(self) -> &'static str {
+        match self {
+            Self::English => "Stopping…",
+            Self::Swedish => "Avbryter…",
+        }
+    }
+
+    pub fn remove(self) -> &'static str {
+        match self {
+            Self::English => "Remove from list",
+            Self::Swedish => "Ta bort från listan",
+        }
+    }
+
+    pub fn queued(self) -> &'static str {
+        match self {
+            Self::English => "Queued",
+            Self::Swedish => "I kö",
+        }
+    }
+
+    pub fn shortcut_hint(self) -> String {
+        let command = if cfg!(target_os = "macos") {
+            "⌘"
+        } else {
+            "Ctrl+"
+        };
+        match self {
+            Self::English => format!("{command}O to add photos · {command}Enter to resize"),
+            Self::Swedish => format!("{command}O lägger till bilder · {command}Enter startar"),
+        }
+    }
+
+    pub fn time_left(self, seconds: u64) -> String {
+        match (self, seconds) {
+            (Self::English, 0..=59) => format!("About {seconds} s left"),
+            (Self::English, _) => format!("About {} min left", seconds.div_ceil(60)),
+            (Self::Swedish, 0..=59) => format!("Cirka {seconds} s kvar"),
+            (Self::Swedish, _) => format!("Cirka {} min kvar", seconds.div_ceil(60)),
+        }
+    }
+
+    pub fn stopped(self, done: usize, total: usize) -> String {
+        match self {
+            Self::English => format!("Stopped after {done} of {total} images"),
+            Self::Swedish => format!("Avbröts efter {done} av {total} bilder"),
+        }
+    }
+
+    pub fn size_change(self, before: &str, after: &str) -> String {
+        match self {
+            Self::English => format!("{before} → {after} in total"),
+            Self::Swedish => format!("{before} → {after} totalt"),
         }
     }
 
@@ -406,18 +528,8 @@ impl Language {
 
 /// Loads the remembered JPEG quality, falling back to the default.
 pub fn load_quality() -> u8 {
-    let Some(path) = config_path() else {
-        return JPEG_QUALITY;
-    };
-
-    let Ok(contents) = fs::read_to_string(path) else {
-        return JPEG_QUALITY;
-    };
-
-    contents
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("quality="))
-        .find_map(|value| value.trim().parse::<u8>().ok())
+    read_setting("quality")
+        .and_then(|value| value.parse::<u8>().ok())
         .map(|quality| quality.clamp(1, 100))
         .unwrap_or(JPEG_QUALITY)
 }
@@ -425,6 +537,40 @@ pub fn load_quality() -> u8 {
 /// Remembers the chosen JPEG quality without disturbing other settings.
 pub fn save_quality(quality: u8) {
     write_setting("quality", &quality.clamp(1, 100).to_string());
+}
+
+/// Loads the remembered long edge, falling back to the default.
+pub fn load_long_edge() -> u32 {
+    read_setting("long_edge")
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|edge| (MIN_LONG_EDGE..=MAX_LONG_EDGE).contains(edge))
+        .unwrap_or(DEFAULT_LONG_EDGE)
+}
+
+pub fn save_long_edge(edge: u32) {
+    write_setting("long_edge", &edge.to_string());
+}
+
+/// Loads whether EXIF metadata is kept (on unless turned off).
+pub fn load_keep_metadata() -> bool {
+    read_setting("keep_metadata").is_none_or(|value| value != "false")
+}
+
+pub fn save_keep_metadata(keep: bool) {
+    write_setting("keep_metadata", if keep { "true" } else { "false" });
+}
+
+fn read_setting(key: &str) -> Option<String> {
+    let contents = fs::read_to_string(config_path()?).ok()?;
+    parse_setting(&contents, key)
+}
+
+fn parse_setting(contents: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}=");
+    contents
+        .lines()
+        .find_map(|line| line.trim().strip_prefix(&prefix))
+        .map(|value| value.trim().to_owned())
 }
 
 fn write_setting(key: &str, value: &str) {
@@ -516,6 +662,25 @@ mod tests {
         assert_eq!(Language::from_code("en"), Some(Language::English));
         assert_eq!(Language::from_code("SV"), Some(Language::Swedish));
         assert_eq!(Language::from_code("de"), None);
+    }
+
+    #[test]
+    fn parses_settings_lines() {
+        let contents = "language=sv\nquality=85\nlong_edge=2560\nkeep_metadata=false\n";
+        assert_eq!(parse_setting(contents, "language").as_deref(), Some("sv"));
+        assert_eq!(parse_setting(contents, "quality").as_deref(), Some("85"));
+        assert_eq!(
+            parse_setting(contents, "keep_metadata").as_deref(),
+            Some("false")
+        );
+        assert_eq!(parse_setting(contents, "missing"), None);
+    }
+
+    #[test]
+    fn formats_time_left() {
+        assert_eq!(Language::English.time_left(12), "About 12 s left");
+        assert_eq!(Language::English.time_left(61), "About 2 min left");
+        assert_eq!(Language::Swedish.time_left(120), "Cirka 2 min kvar");
     }
 
     #[test]

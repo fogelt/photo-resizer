@@ -5,18 +5,63 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::PngEncoder;
+use image::codecs::tiff::TiffEncoder;
+use image::codecs::webp::WebPEncoder;
 use image::imageops::FilterType;
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader};
 
-/// The longest edge of every resized image, in pixels.
-pub const MAX_EDGE: u32 = 1920;
+/// The default longest edge of every resized image, in pixels.
+pub const DEFAULT_LONG_EDGE: u32 = 1920;
+
+/// One-click long-edge sizes, in pixels.
+///
+/// 1200 suits email and social media, 1600–1920 most web galleries, 2560 sharp
+/// viewing on high-resolution laptops, and 3840 4K screens.
+pub const LONG_EDGE_PRESETS: [u32; 5] = [1200, 1600, 1920, 2560, 3840];
+
+/// The smallest and largest long edge that can be typed in.
+pub const MIN_LONG_EDGE: u32 = 100;
+pub const MAX_LONG_EDGE: u32 = 20_000;
 
 /// Default JPEG quality used when re-encoding photos.
 pub const JPEG_QUALITY: u8 = 92;
+
+/// How every image in a batch is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResizeOptions {
+    /// The longest edge of the output, in pixels. Images are never enlarged.
+    pub max_edge: u32,
+    /// The quality used when a JPEG has to be re-encoded.
+    pub jpeg_quality: u8,
+    /// Keep EXIF metadata (camera, capture date, copyright). The colour profile
+    /// is always kept because dropping it changes how colours look.
+    pub keep_metadata: bool,
+}
+
+impl Default for ResizeOptions {
+    fn default() -> Self {
+        Self {
+            max_edge: DEFAULT_LONG_EDGE,
+            jpeg_quality: JPEG_QUALITY,
+            keep_metadata: true,
+        }
+    }
+}
+
+/// Parses a typed long edge, accepting values like `2400` or `2400 px`.
+pub fn parse_long_edge(input: &str) -> Option<u32> {
+    let digits = input.trim().trim_end_matches("px").trim();
+    digits
+        .parse::<u32>()
+        .ok()
+        .filter(|edge| (MIN_LONG_EDGE..=MAX_LONG_EDGE).contains(edge))
+}
 
 /// Why a user-entered folder name cannot be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +123,16 @@ pub fn collect_images(paths: &[PathBuf]) -> CollectedImages {
 }
 
 fn visit(path: &Path, depth: usize, collected: &mut CollectedImages, seen: &mut HashSet<String>) {
+    // Hidden files inside dropped folders are system clutter (`.DS_Store`,
+    // and the `._IMG_1234.jpg` resource forks macOS writes to exFAT cards).
+    // Ignore them silently instead of reporting them as skipped or failed.
+    let hidden = path
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with('.'));
+    if depth > 0 && hidden {
+        return;
+    }
+
     if depth > 16 {
         collected.skipped += 1;
         return;
@@ -156,8 +211,7 @@ pub fn fit_within(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
 pub fn process_image(
     input: &Path,
     output: &Path,
-    max_edge: u32,
-    jpeg_quality: u8,
+    options: &ResizeOptions,
 ) -> Result<ProcessedImage, ProcessError> {
     let reader = ImageReader::open(input)
         .map_err(|error| ProcessError::Open(error.to_string()))?
@@ -180,70 +234,100 @@ pub fn process_image(
     // Cameras store rotation in EXIF instead of rotating the pixels. Read the
     // orientation first so the dimensions we reason about match what a browser
     // will display.
-    let orientation = decoder
-        .orientation()
-        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let exif = decoder.exif_metadata().ok().flatten();
+    let icc_profile = decoder.icc_profile().ok().flatten();
+
     let (raw_width, raw_height) = decoder.dimensions();
     let (source_width, source_height) = if rotates_dimensions(orientation) {
         (raw_height, raw_width)
     } else {
         (raw_width, raw_height)
     };
-    let (width, height) = fit_within(source_width, source_height, max_edge);
+    let (width, height) = fit_within(source_width, source_height, options.max_edge);
     let output_format = ImageFormat::from_path(output).unwrap_or(source_format);
 
-    let quality_differs = output_format == ImageFormat::Jpeg && jpeg_quality != JPEG_QUALITY;
-
-    if (width, height) == (source_width, source_height)
+    let quality_differs =
+        output_format == ImageFormat::Jpeg && options.jpeg_quality != JPEG_QUALITY;
+    let unchanged = (width, height) == (source_width, source_height)
         && output_format == source_format
-        && !quality_differs
-    {
-        // Nothing to resize: copying the original bytes avoids a generation of
-        // JPEG loss and keeps the file size (and metadata) exactly as it was.
-        drop(decoder);
-        fs::copy(input, output).map_err(|error| ProcessError::Copy(error.to_string()))?;
+        && !quality_differs;
 
-        let output_bytes = fs::metadata(output)
-            .map(|metadata| metadata.len())
-            .unwrap_or_default();
-
-        return Ok(ProcessedImage {
-            source_width,
-            source_height,
-            width,
-            height,
-            source_bytes,
-            output_bytes,
-        });
-    }
-
-    let mut image = DynamicImage::from_decoder(decoder)
-        .map_err(|error| ProcessError::Decode(error.to_string()))?;
-    image.apply_orientation(orientation);
-
-    if (width, height) != (source_width, source_height) {
-        image = image.resize_exact(width, height, FilterType::Lanczos3);
-    }
-
-    save_image(&image, output, output_format, jpeg_quality)?;
-
-    let output_bytes = fs::metadata(output)
-        .map(|metadata| metadata.len())
-        .unwrap_or_default();
-
-    Ok(ProcessedImage {
+    let processed = |output_bytes| ProcessedImage {
         source_width,
         source_height,
         width,
         height,
         source_bytes,
         output_bytes,
-    })
+    };
+
+    if unchanged {
+        // Nothing to resize: copying the original bytes avoids a generation of
+        // JPEG loss and keeps the file exactly as it was.
+        let nothing_to_strip = exif.is_none()
+            && orientation == Orientation::NoTransforms
+            && source_format != ImageFormat::Jpeg;
+
+        if options.keep_metadata || nothing_to_strip {
+            drop(decoder);
+            write_atomically(output, |writer| {
+                let mut source = File::open(input)?;
+                std::io::copy(&mut source, writer).map(|_| ())
+            })
+            .map_err(|error| ProcessError::Copy(error.to_string()))?;
+            return Ok(processed(file_size(output)));
+        }
+
+        // Metadata can be stripped from a JPEG without re-encoding, as long as
+        // no EXIF rotation has to be baked into the pixels first.
+        if source_format == ImageFormat::Jpeg && orientation == Orientation::NoTransforms {
+            if let Some(stripped) = fs::read(input)
+                .ok()
+                .and_then(|bytes| strip_jpeg_metadata(&bytes))
+            {
+                drop(decoder);
+                write_atomically(output, |writer| writer.write_all(&stripped))
+                    .map_err(|error| ProcessError::Copy(error.to_string()))?;
+                return Ok(processed(file_size(output)));
+            }
+        }
+    }
+
+    let mut image = DynamicImage::from_decoder(decoder)
+        .map_err(|error| ProcessError::Decode(error.to_string()))?;
+    image.apply_orientation(orientation);
+
+    if (width, height) != (image.width(), image.height()) {
+        image = image.resize_exact(width, height, FilterType::Lanczos3);
+    }
+
+    // The pixels are already rotated, so the EXIF orientation must be reset or
+    // viewers would rotate the photo a second time.
+    let exif = exif.filter(|_| options.keep_metadata).map(|mut exif| {
+        let _ = Orientation::remove_from_exif_chunk(&mut exif);
+        exif
+    });
+
+    save_image(
+        &image,
+        output,
+        output_format,
+        options.jpeg_quality,
+        icc_profile,
+        exif,
+    )?;
+
+    Ok(processed(file_size(output)))
 }
 
-fn rotates_dimensions(orientation: image::metadata::Orientation) -> bool {
-    use image::metadata::Orientation;
+fn file_size(path: &Path) -> u64 {
+    fs::metadata(path)
+        .map(|metadata| metadata.len())
+        .unwrap_or_default()
+}
 
+fn rotates_dimensions(orientation: Orientation) -> bool {
     matches!(
         orientation,
         Orientation::Rotate90
@@ -258,22 +342,148 @@ fn save_image(
     output: &Path,
     format: ImageFormat,
     jpeg_quality: u8,
+    icc_profile: Option<Vec<u8>>,
+    exif: Option<Vec<u8>>,
 ) -> Result<(), ProcessError> {
-    match format {
-        ImageFormat::Jpeg => {
-            // JPEG has no alpha channel; flatten to RGB before encoding.
-            let rgb = image.to_rgb8();
-            let file =
-                File::create(output).map_err(|error| ProcessError::Encode(error.to_string()))?;
-            let mut encoder =
-                JpegEncoder::new_with_quality(BufWriter::new(file), jpeg_quality.clamp(1, 100));
-            encoder
-                .encode_image(&rgb)
-                .map_err(|error| ProcessError::Encode(error.to_string()))
+    // An embedded profile only makes sense if it describes the colour model
+    // that is actually written (a CMYK profile on RGB pixels would be wrong).
+    // JPEG and WebP outputs are written as RGB or greyscale.
+    let grey = !image.color().has_color();
+    let icc_profile = icc_profile.filter(|profile| icc_matches(profile, grey));
+
+    write_atomically(output, |writer| {
+        let result = match format {
+            ImageFormat::Jpeg => encode_with_metadata(
+                image,
+                JpegEncoder::new_with_quality(&mut *writer, jpeg_quality.clamp(1, 100)),
+                icc_profile,
+                exif,
+            ),
+            ImageFormat::Png => {
+                encode_with_metadata(image, PngEncoder::new(&mut *writer), icc_profile, exif)
+            }
+            ImageFormat::WebP => encode_with_metadata(
+                image,
+                WebPEncoder::new_lossless(&mut *writer),
+                icc_profile,
+                exif,
+            ),
+            ImageFormat::Tiff => {
+                encode_with_metadata(image, TiffEncoder::new(&mut *writer), icc_profile, exif)
+            }
+            _ => image.write_to(&mut *writer, format),
+        };
+
+        result.map_err(std::io::Error::other)
+    })
+    .map_err(|error| ProcessError::Encode(error.to_string()))
+}
+
+fn encode_with_metadata(
+    image: &DynamicImage,
+    mut encoder: impl ImageEncoder,
+    icc_profile: Option<Vec<u8>>,
+    exif: Option<Vec<u8>>,
+) -> image::ImageResult<()> {
+    // Encoders that cannot store metadata report `Unsupported`; the image is
+    // still worth writing in that case.
+    if let Some(profile) = icc_profile {
+        let _ = encoder.set_icc_profile(profile);
+    }
+    if let Some(exif) = exif {
+        let _ = encoder.set_exif_metadata(exif);
+    }
+    image.write_with_encoder(encoder)
+}
+
+/// Checks that an ICC profile describes RGB (or greyscale) data.
+pub fn icc_matches(profile: &[u8], grey: bool) -> bool {
+    match profile.get(16..20) {
+        Some(b"RGB ") => !grey,
+        Some(b"GRAY") => grey,
+        _ => false,
+    }
+}
+
+/// Writes to a temporary file next to `output` and renames it into place, so
+/// a failed or interrupted write never leaves a half-written photo behind.
+fn write_atomically(
+    output: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let file_name = output
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "image".to_owned());
+    let temporary = output.with_file_name(format!(".{file_name}.partial"));
+
+    let result = (|| {
+        let mut writer = BufWriter::new(File::create(&temporary)?);
+        write(&mut writer)?;
+        writer.flush()?;
+        drop(writer);
+        fs::rename(&temporary, output)
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+
+    result
+}
+
+/// Removes EXIF, XMP, IPTC and comment segments from a JPEG without touching
+/// the compressed image data. The colour profile (APP2) and the segments that
+/// affect decoding (JFIF, Adobe) are kept.
+///
+/// Returns `None` if the data is not a JPEG this function can walk safely.
+pub fn strip_jpeg_metadata(data: &[u8]) -> Option<Vec<u8>> {
+    if data.get(0..2)? != [0xFF, 0xD8] {
+        return None;
+    }
+
+    let mut output = Vec::with_capacity(data.len());
+    output.extend_from_slice(&[0xFF, 0xD8]);
+    let mut index = 2;
+
+    loop {
+        if *data.get(index)? != 0xFF {
+            return None;
         }
-        _ => image
-            .save_with_format(output, format)
-            .map_err(|error| ProcessError::Encode(error.to_string())),
+
+        // Markers may be preceded by any number of 0xFF fill bytes.
+        while *data.get(index)? == 0xFF {
+            index += 1;
+        }
+
+        let marker = data[index];
+        index += 1;
+
+        match marker {
+            // Standalone markers without a length.
+            0x01 | 0xD0..=0xD8 => output.extend_from_slice(&[0xFF, marker]),
+            // Start of scan or end of image: everything after is copied as-is.
+            0xD9 | 0xDA => {
+                output.extend_from_slice(&[0xFF, marker]);
+                output.extend_from_slice(&data[index..]);
+                return Some(output);
+            }
+            _ => {
+                let length_bytes = data.get(index..index + 2)?;
+                let length = usize::from(u16::from_be_bytes([length_bytes[0], length_bytes[1]]));
+                if length < 2 {
+                    return None;
+                }
+                let segment = data.get(index..index + length)?;
+                index += length;
+
+                // APP1 = EXIF/XMP, APP13 = IPTC/Photoshop, COM = comment.
+                if !matches!(marker, 0xE1 | 0xED | 0xFE) {
+                    output.extend_from_slice(&[0xFF, marker]);
+                    output.extend_from_slice(segment);
+                }
+            }
+        }
     }
 }
 
@@ -369,7 +579,8 @@ pub fn format_bytes(bytes: u64) -> String {
 
     let bytes = bytes as f64;
 
-    if bytes >= MIB {
+    // Switch to MB a little early so sizes never read "1000 KB".
+    if bytes >= 1000.0 * KIB {
         format!("{:.1} MB", bytes / MIB)
     } else if bytes >= KIB {
         format!("{:.0} KB", bytes / KIB)
@@ -382,6 +593,206 @@ pub fn format_bytes(bytes: u64) -> String {
 mod tests {
     use super::*;
     use image::{Rgb, RgbImage};
+
+    /// A minimal little-endian EXIF (TIFF) chunk holding only an orientation.
+    fn exif_with_orientation(orientation: u8) -> Vec<u8> {
+        vec![
+            0x49,
+            0x49,
+            0x2A,
+            0x00,
+            0x08,
+            0x00,
+            0x00,
+            0x00, // header, IFD at 8
+            0x01,
+            0x00, // one entry
+            0x12,
+            0x01,
+            0x03,
+            0x00,
+            0x01,
+            0x00,
+            0x00,
+            0x00, // Orientation, SHORT, 1
+            orientation,
+            0x00,
+            0x00,
+            0x00, // value
+            0x00,
+            0x00,
+            0x00,
+            0x00, // no next IFD
+        ]
+    }
+
+    /// A fake but well-formed-enough RGB ICC profile header.
+    fn rgb_icc_profile() -> Vec<u8> {
+        let mut profile = vec![0u8; 132];
+        profile[0..4].copy_from_slice(&132u32.to_be_bytes());
+        profile[16..20].copy_from_slice(b"RGB ");
+        profile[36..40].copy_from_slice(b"acsp");
+        profile
+    }
+
+    fn write_jpeg_with_metadata(path: &Path, width: u32, height: u32, orientation: u8) {
+        let mut source = RgbImage::new(width, height);
+        source.put_pixel(0, 0, Rgb([255, 0, 0]));
+
+        let mut encoder =
+            JpegEncoder::new_with_quality(BufWriter::new(File::create(path).unwrap()), 92);
+        encoder.set_icc_profile(rgb_icc_profile()).unwrap();
+        encoder
+            .set_exif_metadata(exif_with_orientation(orientation))
+            .unwrap();
+        DynamicImage::ImageRgb8(source)
+            .write_with_encoder(encoder)
+            .unwrap();
+    }
+
+    /// Dimensions, EXIF and ICC profile of a written test image.
+    type Metadata = ((u32, u32), Option<Vec<u8>>, Option<Vec<u8>>);
+
+    fn read_metadata(path: &Path) -> Metadata {
+        let mut decoder = ImageReader::open(path)
+            .unwrap()
+            .with_guessed_format()
+            .unwrap()
+            .into_decoder()
+            .unwrap();
+        let exif = decoder.exif_metadata().unwrap();
+        let icc = decoder.icc_profile().unwrap();
+        (decoder.dimensions(), exif, icc)
+    }
+
+    #[test]
+    fn formats_byte_counts() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(70 * 1024), "70 KB");
+        assert_eq!(format_bytes(1000 * 1024), "1.0 MB");
+        assert_eq!(format_bytes(6 * 1024 * 1024), "6.0 MB");
+    }
+
+    #[test]
+    fn parses_long_edges() {
+        assert_eq!(parse_long_edge("2400"), Some(2400));
+        assert_eq!(parse_long_edge(" 1080 px "), Some(1080));
+        assert_eq!(parse_long_edge("50"), None);
+        assert_eq!(parse_long_edge("abc"), None);
+        assert_eq!(parse_long_edge("999999"), None);
+    }
+
+    #[test]
+    fn icc_profiles_must_match_the_colour_model() {
+        let rgb = rgb_icc_profile();
+        assert!(icc_matches(&rgb, false));
+        assert!(!icc_matches(&rgb, true));
+
+        let mut cmyk = rgb.clone();
+        cmyk[16..20].copy_from_slice(b"CMYK");
+        assert!(!icc_matches(&cmyk, false));
+        assert!(!icc_matches(&[1, 2, 3], false));
+    }
+
+    #[test]
+    fn keeps_colour_profile_and_resets_orientation() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("rotated.jpg");
+        let output = temp.path().join("out.jpg");
+
+        // Stored landscape, displayed portrait (orientation 6 = rotate 90°).
+        write_jpeg_with_metadata(&input, 300, 200, 6);
+
+        let options = ResizeOptions {
+            max_edge: 150,
+            ..ResizeOptions::default()
+        };
+        let result = process_image(&input, &output, &options).unwrap();
+        assert_eq!((result.width, result.height), (100, 150));
+
+        let (dimensions, exif, icc) = read_metadata(&output);
+        assert_eq!(dimensions, (100, 150), "pixels are rotated upright");
+        assert_eq!(icc, Some(rgb_icc_profile()), "colour profile is kept");
+        let exif = exif.expect("EXIF is kept");
+        assert_eq!(
+            Orientation::from_exif_chunk(&exif),
+            Some(Orientation::NoTransforms),
+            "orientation is reset so viewers do not rotate twice"
+        );
+    }
+
+    #[test]
+    fn strips_exif_but_keeps_colour_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("rotated.jpg");
+        let output = temp.path().join("out.jpg");
+        write_jpeg_with_metadata(&input, 300, 200, 6);
+
+        let options = ResizeOptions {
+            max_edge: 150,
+            keep_metadata: false,
+            ..ResizeOptions::default()
+        };
+        process_image(&input, &output, &options).unwrap();
+
+        let (dimensions, exif, icc) = read_metadata(&output);
+        assert_eq!(dimensions, (100, 150));
+        assert_eq!(exif, None);
+        assert_eq!(icc, Some(rgb_icc_profile()));
+    }
+
+    #[test]
+    fn strips_small_jpegs_without_reencoding() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("small.jpg");
+        let output = temp.path().join("out.jpg");
+        write_jpeg_with_metadata(&input, 64, 48, 1);
+
+        let options = ResizeOptions {
+            keep_metadata: false,
+            ..ResizeOptions::default()
+        };
+        process_image(&input, &output, &options).unwrap();
+
+        let (dimensions, exif, icc) = read_metadata(&output);
+        assert_eq!(dimensions, (64, 48));
+        assert_eq!(exif, None);
+        assert_eq!(icc, Some(rgb_icc_profile()));
+        assert_eq!(
+            image::open(&input).unwrap().to_rgb8(),
+            image::open(&output).unwrap().to_rgb8(),
+            "pixels are untouched"
+        );
+        assert!(fs::metadata(&output).unwrap().len() < fs::metadata(&input).unwrap().len());
+    }
+
+    #[test]
+    fn rejects_non_jpeg_data_when_stripping() {
+        assert_eq!(strip_jpeg_metadata(b"not a jpeg"), None);
+        assert_eq!(strip_jpeg_metadata(&[0xFF, 0xD8, 0xFF, 0xE1, 0x00]), None);
+    }
+
+    #[test]
+    fn leaves_no_temporary_files_behind() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("in.png");
+        let output_dir = temp.path().join("out");
+        fs::create_dir(&output_dir).unwrap();
+        RgbImage::new(2400, 1600).save(&input).unwrap();
+
+        process_image(
+            &input,
+            &output_dir.join("in.png"),
+            &ResizeOptions::default(),
+        )
+        .unwrap();
+
+        let names: Vec<_> = fs::read_dir(&output_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("in.png")]);
+    }
 
     #[test]
     fn fit_within_shrinks_landscape_images() {
@@ -453,6 +864,8 @@ mod tests {
         fs::write(temp.path().join("one.png"), b"not really an image").unwrap();
         fs::write(nested.join("two.JPG"), b"not really an image").unwrap();
         fs::write(temp.path().join("notes.txt"), b"ignore me").unwrap();
+        fs::write(temp.path().join(".DS_Store"), b"finder clutter").unwrap();
+        fs::write(nested.join("._two.JPG"), b"resource fork").unwrap();
 
         let collected = collect_images(&[temp.path().to_path_buf()]);
 
@@ -470,7 +883,7 @@ mod tests {
         source.put_pixel(0, 0, Rgb([255, 0, 0]));
         source.save(&input).unwrap();
 
-        let result = process_image(&input, &output, 1920, 92).unwrap();
+        let result = process_image(&input, &output, &ResizeOptions::default()).unwrap();
 
         assert_eq!((result.source_width, result.source_height), (3000, 2000));
         assert_eq!((result.width, result.height), (1920, 1280));
@@ -485,7 +898,7 @@ mod tests {
         let output = temp.path().join("copy.jpg");
 
         RgbImage::new(640, 480).save(&input).unwrap();
-        let result = process_image(&input, &output, 1920, 92).unwrap();
+        let result = process_image(&input, &output, &ResizeOptions::default()).unwrap();
 
         assert_eq!((result.width, result.height), (640, 480));
         assert_eq!(
